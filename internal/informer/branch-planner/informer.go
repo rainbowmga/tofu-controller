@@ -10,13 +10,13 @@ import (
 	"text/template"
 	"time"
 
-	"github.com/flux-iac/tofu-controller/api/plan"
 	infrav1 "github.com/flux-iac/tofu-controller/api/v1alpha2"
 	"github.com/flux-iac/tofu-controller/internal/config"
 	"github.com/flux-iac/tofu-controller/internal/git/provider"
+	"github.com/flux-iac/tofu-controller/internal/storage"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	"github.com/go-logr/logr"
-	v1 "k8s.io/api/core/v1"
+
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/cache"
@@ -218,7 +218,7 @@ func (i *Informer) updateHandler(oldObj, newObj any) {
 		return
 	}
 
-	plan, err := i.getPlan(ctx, new)
+	plan, err := storage.ReadPlan(ctx, i.client, new)
 	if err != nil {
 		i.log.Error(err, "get plan output")
 
@@ -326,32 +326,6 @@ func (i *Informer) addErrorAnnotation(ctx context.Context, tf *infrav1.Terraform
 	}
 
 	return i.client.Patch(ctx, tf, patch)
-}
-
-func (i *Informer) getPlan(ctx context.Context, obj *infrav1.Terraform) (string, error) {
-	return ReadPlan(ctx, i.client, obj)
-}
-
-func ReadPlan(ctx context.Context, reader client.Reader, obj *infrav1.Terraform) (string, error) {
-	configMaps := &v1.ConfigMapList{}
-
-	if err := reader.List(ctx, configMaps, client.InNamespace(obj.GetNamespace()), client.MatchingLabels{
-		plan.TFPlanNameLabel:      plan.SafeLabelValue(obj.GetName()),
-		plan.TFPlanWorkspaceLabel: plan.SafeLabelValue(obj.WorkspaceName()),
-	}); err != nil {
-		return "", fmt.Errorf("unable to list plan configmaps: %s", err)
-	}
-
-	if len(configMaps.Items) == 0 {
-		return "Please set `spec.storeReadablePlan: human` to view the plan", nil
-	}
-
-	tfPlan, err := plan.NewFromConfigMaps(obj.GetName(), obj.GetNamespace(), string(obj.GetUID()), configMaps.Items)
-	if err != nil {
-		return "", fmt.Errorf("unable to reconstruct plan from configmaps: %s", err)
-	}
-
-	return tfPlan.ToString(), nil
 }
 
 func (i *Informer) isNewPlan(old, new *infrav1.Terraform) bool {

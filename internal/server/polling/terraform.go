@@ -87,7 +87,7 @@ func (s *Server) getSource(ctx context.Context, tf *infrav1.Terraform) (*sourcev
 // reconcileTerraform creates or updates the plan-only copy of originalTF for
 // a pull request. spec is what the pull request would apply, which is the
 // in-cluster spec when it could not be rendered.
-func (s *Server) reconcileTerraform(ctx context.Context, originalTF *infrav1.Terraform, spec infrav1.TerraformSpec, originalSource *sourcev1.GitRepository, pr provider.PullRequest, prID, reportRun string, interval time.Duration) error {
+func (s *Server) reconcileTerraform(ctx context.Context, originalTF *infrav1.Terraform, spec infrav1.TerraformSpec, originalSource *sourcev1.GitRepository, pr provider.PullRequest, prID, reportRun string, interval time.Duration) (*infrav1.Terraform, error) {
 	branch := pr.HeadBranch
 	tfName := config.PullRequestObjectName(originalTF.Name, prID)
 	msg := fmt.Sprintf("Terraform object %s in the namespace %s", tfName, originalTF.Namespace)
@@ -97,12 +97,12 @@ func (s *Server) reconcileTerraform(ctx context.Context, originalTF *infrav1.Ter
 	}
 	source, err := s.reconcileSource(ctx, originalTF.Name, originalSource, ref, prID, interval)
 	if err != nil {
-		return fmt.Errorf("unable to reconcile Source for %s: %w", msg, err)
+		return nil, fmt.Errorf("unable to reconcile Source for %s: %w", msg, err)
 	}
 
 	if artifact := source.GetArtifact(); reportRun != "" && artifact != nil && !strings.HasSuffix(artifact.Revision, pr.HeadSha) {
 		// A recreated copy may encounter the previous run's source artifact.
-		return nil
+		return nil, nil
 	}
 	tf := &infrav1.Terraform{
 		ObjectMeta: metav1.ObjectMeta{
@@ -175,12 +175,12 @@ func (s *Server) reconcileTerraform(ctx context.Context, originalTF *infrav1.Ter
 		return nil
 	})
 	if err != nil {
-		return fmt.Errorf("reconcile failed for %s: %w", msg, err)
+		return nil, fmt.Errorf("reconcile failed for %s: %w", msg, err)
 	} else if op != controllerutil.OperationResultNone {
 		s.log.Info(fmt.Sprintf("%s successfully reconciled", msg), "operation", op)
 	}
 
-	return nil
+	return tf, nil
 }
 
 func (s *Server) reconcileSource(ctx context.Context, tfName string, originalSource *sourcev1.GitRepository, ref sourcev1.GitRepositoryRef, prID string, interval time.Duration) (*sourcev1.GitRepository, error) {

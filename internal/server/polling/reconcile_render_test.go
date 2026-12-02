@@ -2,6 +2,7 @@ package polling
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/onsi/gomega"
@@ -96,6 +97,15 @@ func Test_reconcile_plansRenderedSpec(t *testing.T) {
 	pending["1"] = true
 	expectToSucceed(t, g, server.reconcile(ctx, original, source, prs, gitProvider))
 	g.Expect(planCopies(t, g, ns.Name, original.Name)).To(gomega.HaveKey("1"))
+
+	server.render = func(context.Context, *infrav1.Terraform, *sourcev1.GitRepository, provider.PullRequest, string) (*prRender, error) {
+		return nil, nil
+	}
+	unavailable := errors.New("changed files temporarily unavailable")
+	gitProvider.ListPullRequestChangesReturns(nil, unavailable)
+	err = server.reconcile(ctx, original, source, prs, gitProvider)
+	g.Expect(errors.Is(err, unavailable)).To(gomega.BeTrue())
+	g.Expect(planCopies(t, g, ns.Name, original.Name)["1"].UID).To(gomega.Equal(pr1.UID))
 }
 
 func planCopies(t *testing.T, g gomega.Gomega, namespace, primary string) map[string]*infrav1.Terraform {

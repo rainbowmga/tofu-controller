@@ -4,46 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 
 	infrav1 "github.com/flux-iac/tofu-controller/api/v1alpha2"
 	"github.com/flux-iac/tofu-controller/internal/config"
 	"github.com/flux-iac/tofu-controller/internal/git/provider"
-	branchplanner "github.com/flux-iac/tofu-controller/internal/informer/branch-planner"
+	"github.com/flux-iac/tofu-controller/internal/storage"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
-
-func (s *Server) reconcileReports(ctx context.Context, original *infrav1.Terraform, source *sourcev1.GitRepository, prs []provider.PullRequest, git provider.Provider, reports provider.ReportProvider) error {
-	copies, err := s.listTerraformObjects(ctx, original.Namespace, map[string]string{config.LabelKey: config.LabelValue, config.LabelPrimaryResourceKey: original.Name})
-	if err != nil {
-		return err
-	}
-	byPR := map[string]*infrav1.Terraform{}
-	for _, tf := range copies {
-		byPR[tf.Labels[config.LabelPRIDKey]] = tf
-	}
-	open := map[string]bool{}
-	var errs []error
-	for _, pr := range prs {
-		if pr.Closed {
-			continue
-		}
-		id := strconv.Itoa(pr.Number)
-		open[id] = true
-		if err := s.planStack(ctx, original, source, byPR[id], pr, id, git, reports); err != nil {
-			errs = append(errs, fmt.Errorf("PR %s stack %s: %w", id, original.Name, err))
-		}
-	}
-	for id, tf := range byPR {
-		if !open[id] {
-			errs = append(errs, s.deleteTerraformAndSource(ctx, tf))
-		}
-	}
-	errs = append(errs, s.deleteStaleRenderSources(ctx, source.Namespace, source.Spec.URL, open))
-	return errors.Join(errs...)
-}
 
 func (s *Server) planStack(ctx context.Context, original *infrav1.Terraform, source *sourcev1.GitRepository, copy *infrav1.Terraform, pr provider.PullRequest, id string, git provider.Provider, reports provider.ReportProvider) error {
 	if pr.HeadSha == "" || pr.BaseSha == "" {
@@ -158,8 +127,9 @@ func (s *Server) planStack(ctx context.Context, original *infrav1.Terraform, sou
 	if err != nil {
 		return err
 	}
-	if render != nil && render.terraform == nil || !s.pullRequestInScope(ctx, original, git, pr, render) {
-		return nil
+	spec, err := s.scopedPlanSpec(ctx, original, git, pr, render)
+	if err != nil || spec == nil {
+		return err
 	}
 	if reportID == 0 {
 		r.Behind, err = git.CommitsBehindBase(ctx, pr)
@@ -167,15 +137,12 @@ func (s *Server) planStack(ctx context.Context, original *infrav1.Terraform, sou
 			return err
 		}
 	}
-	spec := original.Spec
-	if render != nil {
-		spec = plannedSpec(spec, render.terraform.Spec)
-	}
 	r.section(key, pendingStatus)
 	if err := save(); err != nil {
 		return err
 	}
-	return s.reconcileTerraform(ctx, original, spec, source, pr, id, run, s.branchPollingInterval)
+	_, err = s.reconcileTerraform(ctx, original, *spec, source, pr, id, run, s.branchPollingInterval)
+	return err
 }
 
 func (s *Server) suspendCopy(ctx context.Context, tf *infrav1.Terraform) error {
@@ -208,7 +175,7 @@ func (s *Server) reportResult(ctx context.Context, tf *infrav1.Terraform, head s
 			return "No changes.", true, nil
 		}
 	}
-	output, err := branchplanner.ReadPlan(ctx, s.clusterClient, tf)
+	output, err := storage.ReadPlan(ctx, s.clusterClient, tf)
 	return "```hcl\n" + output + "\n```", true, err
 }
 
@@ -236,17 +203,14 @@ func reportForPoll(ctx context.Context, git provider.Provider, pr provider.PullR
 	if r.Paused != "" && !(command && thread.Command == "!replan") {
 		return r, false, nil
 	}
-	if pr.MergeRef != "" && pr.MergeSha == "" && !pr.Conflicting {
-		fresh, err := git.GetPullRequest(ctx, pr.Repository, pr.Number)
-		if err != nil {
-			return r, false, err
-		}
-		if fresh.HeadSha != pr.HeadSha || fresh.BaseSha != pr.BaseSha {
-			return r, false, errors.New("PR revisions changed during polling")
-		}
-		pr = fresh
+	fresh, err := resolveMerge(ctx, git, pr)
+	if err != nil {
+		return r, false, err
 	}
-	if pr.Conflicting {
+	if fresh.HeadSha != pr.HeadSha || fresh.BaseSha != pr.BaseSha {
+		return r, false, errors.New("PR revisions changed during polling")
+	}
+	if fresh.Conflicting {
 		r.Paused = "The PR conflicts with its base. Resolve conflicts before replanning."
 		r.Command = max(r.Command, thread.CommandID)
 		return r, false, nil

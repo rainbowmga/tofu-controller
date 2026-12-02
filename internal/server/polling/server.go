@@ -189,14 +189,14 @@ func (s *Server) poll(ctx context.Context, resource types.NamespacedName, secret
 
 // pullRequestInScope reports whether a pull request changes what tf would
 // plan: its module, or with a render, the object its manifests define.
-func (s *Server) pullRequestInScope(ctx context.Context, tf *infrav1.Terraform, gitProvider provider.Provider, pr provider.PullRequest, render *prRender) bool {
+func (s *Server) pullRequestInScope(ctx context.Context, tf *infrav1.Terraform, gitProvider provider.Provider, pr provider.PullRequest, render *prRender) (bool, error) {
 	if tf.Spec.BranchPlanner == nil || !tf.Spec.BranchPlanner.EnablePathScope {
-		return true
+		return true, nil
 	}
 
 	if render != nil && render.changed {
 		s.log.Info("has manifest changed", "PR ID", pr.Number, "name", tf.Name, "namespace", tf.Namespace)
-		return true
+		return true, nil
 	}
 
 	prefixes := []string{strings.TrimLeft(tf.Spec.Path, "./")}
@@ -204,12 +204,12 @@ func (s *Server) pullRequestInScope(ctx context.Context, tf *infrav1.Terraform, 
 		prefixes = append(prefixes, strings.TrimLeft(render.terraform.Spec.Path, "./"))
 	}
 	if slices.Contains(prefixes, "") {
-		return true
+		return true, nil
 	}
 
 	changes, err := gitProvider.ListPullRequestChanges(ctx, pr)
 	if err != nil {
-		s.log.Error(err, "can't list pull request changes", "PR ID", pr.Number, "name", tf.Name, "namespace", tf.Namespace)
+		return false, fmt.Errorf("listing pull request changes: %w", err)
 	}
 
 	for _, change := range changes {
@@ -220,24 +220,36 @@ func (s *Server) pullRequestInScope(ctx context.Context, tf *infrav1.Terraform, 
 			for _, prefix := range prefixes {
 				if strings.HasPrefix(path, prefix) {
 					s.log.Info("has terraform changed", "path", path)
-					return true
+					return true, nil
 				}
 			}
 		}
 	}
 
-	return false
+	return false, nil
 }
 
-// refreshMerge fetches the pull request on its own, which makes the provider
-// compute its merge onto the base and report conflicts; the list does not.
-func (s *Server) refreshMerge(ctx context.Context, gitProvider provider.Provider, pr provider.PullRequest) provider.PullRequest {
-	fresh, err := gitProvider.GetPullRequest(ctx, pr.Repository, pr.Number)
-	if err != nil {
-		s.log.Error(err, "unable to refresh the pull request", "PR ID", pr.Number)
-		return pr
+// The list endpoint can omit mergeability until the provider resolves the PR individually.
+func resolveMerge(ctx context.Context, git provider.Provider, pr provider.PullRequest) (provider.PullRequest, error) {
+	if pr.MergeRef == "" || pr.MergeSha != "" || pr.Conflicting {
+		return pr, nil
 	}
-	return fresh
+	return git.GetPullRequest(ctx, pr.Repository, pr.Number)
+}
+
+func (s *Server) scopedPlanSpec(ctx context.Context, original *infrav1.Terraform, git provider.Provider, pr provider.PullRequest, render *prRender) (*infrav1.TerraformSpec, error) {
+	if render != nil && render.terraform == nil {
+		return nil, nil
+	}
+	inScope, err := s.pullRequestInScope(ctx, original, git, pr, render)
+	if err != nil || !inScope {
+		return nil, err
+	}
+	if render == nil {
+		return &original.Spec, nil
+	}
+	spec := plannedSpec(original.Spec, render.terraform.Spec)
+	return &spec, nil
 }
 
 // commentConflict tells the pull request once per head that it is not planned
@@ -284,161 +296,108 @@ func commandSince(tf *infrav1.Terraform) time.Time {
 }
 
 func (s *Server) reconcile(ctx context.Context, original *infrav1.Terraform, source *sourcev1.GitRepository, prs []provider.PullRequest, gitProvider provider.Provider) error {
-	log := s.log.WithValues("terraform", original.Name, "namespace", original.Namespace, "source", source.Name)
-
-	if reports, ok := gitProvider.(provider.ReportProvider); ok {
-		return s.reconcileReports(ctx, original, source, prs, gitProvider, reports)
+	copies, err := s.listTerraformObjects(ctx, original.Namespace, map[string]string{
+		bpconfig.LabelKey: bpconfig.LabelValue, bpconfig.LabelPrimaryResourceKey: original.Name,
+	})
+	if err != nil {
+		return fmt.Errorf("listing plan copies: %w", err)
 	}
-
-	log.Info("starting reconciliation ...")
-
-	// Create a map of the pull requests that get a plan, with the PR number as
-	// the key and the PR itself as the value.
-	prMap := map[string]provider.PullRequest{}
+	remaining := map[string]*infrav1.Terraform{}
+	for _, tf := range copies {
+		remaining[tf.Labels[bpconfig.LabelPRIDKey]] = tf
+	}
 	open := map[string]bool{}
+	reports, sticky := gitProvider.(provider.ReportProvider)
+	var errs []error
 	for _, pr := range prs {
-		prId := fmt.Sprintf("%d", pr.Number)
 		if pr.Closed {
 			continue
 		}
-		open[prId] = true
-
-		// A pull request that cannot merge has nothing worth planning.
-		if pr.MergeRef != "" && pr.MergeSha == "" {
-			pr = s.refreshMerge(ctx, gitProvider, pr)
-			if pr.Conflicting {
-				log.Info("the pull request conflicts with its base, nothing to plan", "PR ID", prId)
-				s.commentConflict(ctx, gitProvider, pr)
-				continue
-			}
-		}
-
-		// Plan the object the pull request would apply, rendered from its
-		// Kustomization at the planned revision, rather than the object in
-		// the cluster.
-		render, err := s.render(ctx, original, source, pr, prId)
-		if errors.Is(err, errRenderPending) {
-			// Keep any existing plan object until the source catches up.
-			log.Info("waiting for the pull request source to reach the planned revision", "PR ID", prId)
-			prMap[prId] = pr
-			continue
+		id := strconv.Itoa(pr.Number)
+		open[id] = true
+		tf := remaining[id]
+		delete(remaining, id)
+		if sticky {
+			err = s.planStack(ctx, original, source, tf, pr, id, gitProvider, reports)
+		} else {
+			err = s.reconcileBranch(ctx, original, source, tf, pr, id, gitProvider)
 		}
 		if err != nil {
-			log.Error(err, "unable to render the pull request, planning the in-cluster object", "PR ID", prId)
+			errs = append(errs, fmt.Errorf("PR %s stack %s: %w", id, original.Name, err))
+		}
+	}
+	for _, tf := range remaining {
+		errs = append(errs, s.deleteTerraformAndSource(ctx, tf))
+	}
+	errs = append(errs, s.deleteStaleRenderSources(ctx, source.Namespace, source.Spec.URL, open))
+	return errors.Join(errs...)
+}
+
+func (s *Server) reconcileBranch(ctx context.Context, original *infrav1.Terraform, source *sourcev1.GitRepository, tf *infrav1.Terraform, pr provider.PullRequest, id string, gitProvider provider.Provider) error {
+	fresh, err := resolveMerge(ctx, gitProvider, pr)
+	if err != nil {
+		s.log.Error(err, "unable to refresh the pull request", "PR ID", id)
+	} else {
+		pr = fresh
+	}
+	if pr.Conflicting {
+		s.commentConflict(ctx, gitProvider, pr)
+	} else {
+		render, err := s.render(ctx, original, source, pr, id)
+		if errors.Is(err, errRenderPending) {
+			if tf != nil {
+				return s.handlePlanCommand(ctx, tf, pr, gitProvider)
+			}
+			return nil
+		}
+		if err != nil {
+			s.log.Error(err, "unable to render the pull request, planning the in-cluster object", "PR ID", id)
 			render = nil
 		}
-		if render != nil && render.terraform == nil {
-			log.Info("the pull request removes this object, nothing to plan", "PR ID", prId)
-			continue
-		}
-
-		if !s.pullRequestInScope(ctx, original, gitProvider, pr, render) {
-			continue
-		}
-
-		prMap[prId] = pr
-		log.Info("mapping PR", "PR ID", prId)
-
-		spec := original.Spec
-		if render != nil {
-			spec = plannedSpec(original.Spec, render.terraform.Spec)
-		}
-
-		// Reconcile the Terraform objects related to each PR.
-		// If an error occurs, log it and continue with the next PR.
-		if err := s.reconcileTerraform(ctx, original, spec, source, pr, prId, "", s.branchPollingInterval); err != nil {
-			log.Error(err, "failed to reconcile Terraform object for PR", "PR ID", prId)
-		} else {
-			log.Info("successfully reconciled Terraform object for PR", "PR ID", prId)
-		}
-	}
-
-	if err := s.deleteStaleRenderSources(ctx, source.Namespace, source.Spec.URL, open); err != nil {
-		log.Error(err, "failed to delete render sources of closed pull requests")
-	}
-
-	// List the Terraform planner objects in the namespace of the original object
-	log.Info("listing Terraform objects...")
-	tfPlannerObjects, err := s.listTerraformObjects(ctx, original.Namespace, map[string]string{
-		bpconfig.LabelKey:                bpconfig.LabelValue,
-		bpconfig.LabelPrimaryResourceKey: original.Name,
-	})
-
-	// If an error occurs, wrap it with context information and return it.
-	if err != nil {
-		return fmt.Errorf("failed to list Terraform objects: %w", err)
-	}
-
-	log.Info("iterating over Terraform planner objects...")
-	// For each Terraform object created by the branch planner,
-	// check if there's a corresponding open PR. If not, delete the Terraform object.
-	for _, tfPlannerObject := range tfPlannerObjects {
-		prId := tfPlannerObject.Labels[bpconfig.LabelPRIDKey]
-		pr, exist := prMap[prId]
-		// If the PR does not exist or has been closed, delete the related Terraform object.
-		// If an error occurs, log it.
-		if !exist || pr.Closed {
-			log.Info("the PR either does not exist or has been closed, deleting corresponding Terraform object...", "PR ID", prId)
-			if err = s.deleteTerraformAndSource(ctx, tfPlannerObject); err != nil {
-				log.Error(err, "failed to delete Terraform object", "name", tfPlannerObject.Name, "namespace", tfPlannerObject.Namespace, "PR ID", prId)
-			} else {
-				log.Info("successfully deleted Terraform object", "name", tfPlannerObject.Name, "namespace", tfPlannerObject.Namespace, "PR ID", prId)
-			}
-
-			// If the PR does not exist, continue with the next Terraform object.
-			continue
-		}
-
-		// The newest "!replan" or "!ack" comment since the copy last acted
-		// decides what happens to it.
-		log.Info("checking last comment...")
-		comments, err := gitProvider.GetLastComments(ctx, pr, commandSince(tfPlannerObject))
+		spec, err := s.scopedPlanSpec(ctx, original, gitProvider, pr, render)
 		if err != nil {
-			log.Error(err, "failed to get last comment", "PR ID", prId)
+			return err
 		}
-
-		// it was sorted by created time desc
-		for _, comment := range comments {
-			if comment == nil {
-				continue
+		if spec != nil {
+			tf, err = s.reconcileTerraform(ctx, original, *spec, source, pr, id, "", s.branchPollingInterval)
+			if err != nil {
+				return err
 			}
-			if strings.Contains(comment.Body, "!replan") {
-				log.Info("last comment contains '!replan', triggering replan action...")
-
-				placeholderComment, err := gitProvider.AddCommentToPullRequest(ctx, pr, []byte(fmt.Sprintf("Planning `%s` in progress...", original.Name)))
-				if err != nil {
-					log.Error(err, "failed to add comment to pull request", "PR ID", prId)
-				} else {
-					log.Info("successfully added comment to pull request", "PR ID", prId)
-				}
-
-				if err = s.replanTerraform(ctx, tfPlannerObject, placeholderComment.ID); err != nil {
-					log.Error(err, "failed to trigger replan")
-				} else {
-					log.Info("successfully triggered replan", "PR ID", prId)
-				}
-
-				break
-			}
-			if strings.Contains(comment.Body, "!ack") {
-				log.Info("last comment contains '!ack', suspending the plan until the pull request changes...")
-
-				if err := s.acknowledgeTerraform(ctx, tfPlannerObject, pr.HeadSha); err != nil {
-					log.Error(err, "failed to acknowledge the plan", "PR ID", prId)
-					break
-				}
-				body := fmt.Sprintf("Acknowledged: `%s` will not be planned again until this pull request changes. Comment `!replan` to plan it now.", original.Name)
-				if _, err := gitProvider.AddCommentToPullRequest(ctx, pr, []byte(body)); err != nil {
-					log.Error(err, "failed to add comment to pull request", "PR ID", prId)
-				}
-
-				break
-			}
+			return s.handlePlanCommand(ctx, tf, pr, gitProvider)
 		}
 	}
+	if tf != nil {
+		return s.deleteTerraformAndSource(ctx, tf)
+	}
+	return nil
+}
 
-	// If everything went well, return nil to indicate no errors occurred.
-	log.Info("reconciliation process completed. Next run after: " + time.Now().Add(s.pollingInterval).Format(time.RFC3339))
+func (s *Server) handlePlanCommand(ctx context.Context, tf *infrav1.Terraform, pr provider.PullRequest, gitProvider provider.Provider) error {
+	comments, err := gitProvider.GetLastComments(ctx, pr, commandSince(tf))
+	if err != nil {
+		return err
+	}
+	for _, comment := range comments {
+		if comment == nil {
+			continue
+		}
+		name := tf.Labels[bpconfig.LabelPrimaryResourceKey]
+		if strings.Contains(comment.Body, "!replan") {
+			placeholder, err := gitProvider.AddCommentToPullRequest(ctx, pr, []byte(fmt.Sprintf("Planning `%s` in progress...", name)))
+			if err != nil {
+				return err
+			}
+			return s.replanTerraform(ctx, tf, placeholder.ID)
+		}
+		if strings.Contains(comment.Body, "!ack") {
+			if err := s.acknowledgeTerraform(ctx, tf, pr.HeadSha); err != nil {
+				return err
+			}
+			body := fmt.Sprintf("Acknowledged: `%s` will not be planned again until this pull request changes. Comment `!replan` to plan it now.", name)
+			_, err := gitProvider.AddCommentToPullRequest(ctx, pr, []byte(body))
+			return err
+		}
+	}
 	return nil
 }
 
