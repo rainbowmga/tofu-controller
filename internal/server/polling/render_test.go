@@ -256,6 +256,8 @@ func Test_pullRequestInScope(t *testing.T) {
 		want    bool
 	}{
 		{"module change", []provider.Change{{Path: "tofu/modules/stack/main.tf"}}, nil, true},
+		{"sibling module with shared prefix", []provider.Change{{Path: "tofu/modules/stack-old/main.tf"}}, nil, false},
+		{"rename out of module", []provider.Change{{PreviousPath: "tofu/modules/stack/main.tf", Path: "tofu/modules/other/main.tf"}}, nil, true},
 		{"module change with an unchanged render", []provider.Change{{Path: "tofu/modules/stack/main.tf"}}, unchanged, true},
 		{"rendered object changed", []provider.Change{{Path: "infrastructure/prod/stack.yaml"}}, changed, true},
 		{"manifest change needs a render", []provider.Change{{Path: "infrastructure/prod/stack.yaml"}}, nil, false},

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -120,4 +121,45 @@ func planCopies(t *testing.T, g gomega.Gomega, namespace, primary string) map[st
 		out[list.Items[i].Labels[bpconfig.LabelPRIDKey]] = &list.Items[i]
 	}
 	return out
+}
+
+func TestPollSharesGitReadsAcrossStacks(t *testing.T) {
+	g := gomega.NewWithT(t)
+	ctx := t.Context()
+	ns := newNamespace(t, g)
+	source := &sourcev1.GitRepository{ObjectMeta: metav1.ObjectMeta{Name: "release", Namespace: ns.Name}, Spec: sourcev1.GitRepositorySpec{URL: "https://github.com/example/fleet"}}
+	g.Expect(k8sClient.Create(ctx, source)).To(gomega.Succeed())
+	git := &providerfakes.FakeProvider{}
+	pr := provider.PullRequest{Number: 4, HeadBranch: "feature", Link: "https://github.com/example/fleet/pull/4", MergeRef: "refs/pull/4/merge"}
+	git.ListPullRequestsReturns([]provider.PullRequest{pr}, nil)
+	git.GetPullRequestReturns(pr, nil)
+	git.ListPullRequestChangesReturns([]provider.Change{{Path: "modules/a/main.tf"}}, nil)
+	s, err := New(WithClusterClient(k8sClient), WithCustomProviderURLParserFn(func(string, ...provider.ProviderOption) (provider.Provider, provider.Repository, error) {
+		return git, provider.Repository{Org: "example", Name: "fleet"}, nil
+	}))
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	var stacks []*infrav1.Terraform
+	for _, name := range []string{"a", "b"} {
+		tf := &infrav1.Terraform{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns.Name}, Spec: infrav1.TerraformSpec{Path: "modules/" + name, SourceRef: infrav1.CrossNamespaceSourceReference{Kind: "GitRepository", Name: source.Name}, BranchPlanner: &infrav1.BranchPlanner{EnablePathScope: true}}}
+		g.Expect(k8sClient.Create(ctx, tf)).To(gomega.Succeed())
+		stacks = append(stacks, tf)
+	}
+	poll := func() {
+		s.beginPoll()
+		for _, tf := range stacks {
+			g.Expect(s.poll(ctx, client.ObjectKeyFromObject(tf), &corev1.Secret{Data: map[string][]byte{"token": []byte("test")}})).To(gomega.Succeed())
+		}
+	}
+	poll()
+	g.Expect(git.ListPullRequestsCallCount()).To(gomega.Equal(1))
+	g.Expect(git.GetPullRequestCallCount()).To(gomega.Equal(1))
+	g.Expect(git.ListPullRequestChangesCallCount()).To(gomega.Equal(1))
+	g.Expect(planCopies(t, g, ns.Name, "a")).To(gomega.HaveKey("4"))
+	g.Expect(planCopies(t, g, ns.Name, "b")).To(gomega.BeEmpty())
+	git.ListPullRequestChangesReturns([]provider.Change{{Path: "modules/b/main.tf"}}, nil)
+	poll()
+	g.Expect(git.ListPullRequestsCallCount()).To(gomega.Equal(2))
+	g.Expect(git.GetPullRequestCallCount()).To(gomega.Equal(2))
+	g.Expect(git.ListPullRequestChangesCallCount()).To(gomega.Equal(2))
+	g.Expect(planCopies(t, g, ns.Name, "b")).To(gomega.HaveKey("4"))
 }

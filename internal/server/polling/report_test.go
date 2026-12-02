@@ -142,7 +142,8 @@ func TestConflictedAndLegacyReportsRequireNewCommand(t *testing.T) {
 	g := gomega.NewWithT(t)
 	git := &reportGit{}
 	pr := provider.PullRequest{HeadSha: "head", BaseSha: "base"}
-	r, replan, err := reportForPoll(t.Context(), git, pr, git.thread, true)
+	s := &Server{}
+	r, replan, err := s.reportForPoll(t.Context(), git, pr, git.thread, true)
 	g.Expect(err).NotTo(gomega.HaveOccurred())
 	g.Expect(replan).To(gomega.BeFalse())
 	g.Expect(r.Paused).NotTo(gomega.BeEmpty())
@@ -150,18 +151,18 @@ func TestConflictedAndLegacyReportsRequireNewCommand(t *testing.T) {
 	git.thread.CommandID = 101
 	git.thread.Command = "!replan"
 	pr.Conflicting = true
-	r, replan, err = reportForPoll(t.Context(), git, pr, git.thread, true)
+	r, replan, err = s.reportForPoll(t.Context(), git, pr, git.thread, true)
 	g.Expect(err).NotTo(gomega.HaveOccurred())
 	g.Expect(replan).To(gomega.BeFalse())
 	g.Expect(r.Paused).To(gomega.ContainSubstring("conflicts"))
 	git.thread.Report.Body = r.body()
 	pr.Conflicting = false
-	r, replan, err = reportForPoll(t.Context(), git, pr, git.thread, false)
+	r, replan, err = s.reportForPoll(t.Context(), git, pr, git.thread, false)
 	g.Expect(err).NotTo(gomega.HaveOccurred())
 	g.Expect(replan).To(gomega.BeFalse())
 	g.Expect(r.Paused).NotTo(gomega.BeEmpty())
 	git.thread.CommandID++
-	r, replan, err = reportForPoll(t.Context(), git, pr, git.thread, false)
+	r, replan, err = s.reportForPoll(t.Context(), git, pr, git.thread, false)
 	g.Expect(err).NotTo(gomega.HaveOccurred())
 	g.Expect(replan).To(gomega.BeTrue())
 	g.Expect(r.Paused).To(gomega.BeEmpty())

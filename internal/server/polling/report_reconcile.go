@@ -33,7 +33,7 @@ func (s *Server) planStack(ctx context.Context, original *infrav1.Terraform, sou
 			s.threads[cacheKey] = thread
 		}
 	}
-	r, replanning, err := reportForPoll(ctx, git, pr, thread, copy != nil && (thread.Report == nil || copy.Annotations[config.AnnotationReportRun] == ""))
+	r, replanning, err := s.reportForPoll(ctx, git, pr, thread, copy != nil && (thread.Report == nil || copy.Annotations[config.AnnotationReportRun] == ""))
 	if err != nil {
 		return err
 	}
@@ -179,7 +179,7 @@ func (s *Server) reportResult(ctx context.Context, tf *infrav1.Terraform, head s
 	return "```hcl\n" + output + "\n```", true, err
 }
 
-func reportForPoll(ctx context.Context, git provider.Provider, pr provider.PullRequest, thread provider.PlannerThread, legacy bool) (planReport, bool, error) {
+func (s *Server) reportForPoll(ctx context.Context, git provider.Provider, pr provider.PullRequest, thread provider.PlannerThread, legacy bool) (planReport, bool, error) {
 	r := planReport{reportRevision: reportRevision{Head: pr.HeadSha, Base: pr.BaseSha}, sections: map[string]string{}}
 	command := false
 	if thread.Report != nil {
@@ -203,7 +203,7 @@ func reportForPoll(ctx context.Context, git provider.Provider, pr provider.PullR
 	if r.Paused != "" && !(command && thread.Command == "!replan") {
 		return r, false, nil
 	}
-	fresh, err := resolveMerge(ctx, git, pr)
+	fresh, err := s.resolveMerge(ctx, git, pr)
 	if err != nil {
 		return r, false, err
 	}

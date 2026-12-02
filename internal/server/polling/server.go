@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -38,9 +39,28 @@ type Server struct {
 
 	// render returns a Terraform object as a pull request would apply it.
 	// Tests replace it; it defaults to renderForPullRequest.
-	render  func(ctx context.Context, original *infrav1.Terraform, source *sourcev1.GitRepository, pr provider.PullRequest, prID string) (*prRender, error)
-	renders renderCache
-	threads map[string]provider.PlannerThread
+	render       func(ctx context.Context, original *infrav1.Terraform, source *sourcev1.GitRepository, pr provider.PullRequest, prID string) (*prRender, error)
+	renders      renderCache
+	threads      map[string]provider.PlannerThread
+	repositories map[string]polledRepository
+	paths        map[provider.PullRequest]changedPaths
+	merges       map[provider.PullRequest]mergeResult
+}
+
+type mergeResult struct {
+	pr  provider.PullRequest
+	err error
+}
+
+type changedPaths struct {
+	files []string
+	err   error
+}
+
+type polledRepository struct {
+	git provider.Provider
+	prs []provider.PullRequest
+	err error
 }
 
 func New(options ...Option) (*Server, error) {
@@ -60,6 +80,13 @@ func New(options ...Option) (*Server, error) {
 	return server, nil
 }
 
+func (s *Server) beginPoll() {
+	s.threads = make(map[string]provider.PlannerThread)
+	s.repositories = make(map[string]polledRepository)
+	s.paths = make(map[provider.PullRequest]changedPaths)
+	s.merges = make(map[provider.PullRequest]mergeResult)
+}
+
 func (s *Server) Start(ctx context.Context) error {
 	tick := time.Tick(s.pollingInterval)
 	for {
@@ -68,7 +95,7 @@ func (s *Server) Start(ctx context.Context) error {
 			return nil
 
 		case <-tick:
-			s.threads = make(map[string]provider.PlannerThread)
+			s.beginPoll()
 			// Read the config in each iteration. The idea behind this decision is to
 			// allow the user to change the list of resources without the need of
 			// restart of the pod.
@@ -161,30 +188,34 @@ func (s *Server) poll(ctx context.Context, resource types.NamespacedName, secret
 		return fmt.Errorf("failed to get source object: %w", err)
 	}
 
-	s.log.Info("initializing git provider", "url", source.Spec.URL)
+	repo, ok := s.repositories[source.Spec.URL]
+	if !ok {
+		repo = s.listRepository(ctx, source.Spec.URL, secret)
+		if s.repositories != nil {
+			s.repositories[source.Spec.URL] = repo
+		}
+	}
+	if repo.err != nil {
+		return repo.err
+	}
+	return s.reconcile(ctx, tf, source, repo.prs, repo.git)
+}
+
+func (s *Server) listRepository(ctx context.Context, url string, secret *corev1.Secret) polledRepository {
 	secretOpts, err := provider.OptsFromSecret(secret.Data)
 	if err != nil {
-		s.log.Error(err, "failed to parse provider secret")
-		return fmt.Errorf("failed to parse provider secret: %w", err)
+		return polledRepository{err: fmt.Errorf("parsing provider secret: %w", err)}
 	}
-
 	opts := append([]provider.ProviderOption{provider.WithLogger(s.log)}, secretOpts...)
-	gitProvider, repo, err := s.gitProviderParserFn(source.Spec.URL, opts...)
-
+	git, repo, err := s.gitProviderParserFn(url, opts...)
 	if err != nil {
-		s.log.Error(err, "failed to get git provider")
-		return fmt.Errorf("failed to get git provider: %w", err)
+		return polledRepository{err: fmt.Errorf("initializing git provider: %w", err)}
 	}
-
-	s.log.Info("listing pull requests")
-	prs, err := gitProvider.ListPullRequests(ctx, repo)
+	prs, err := git.ListPullRequests(ctx, repo)
 	if err != nil {
-		s.log.Error(err, "failed to list pull requests")
-		return fmt.Errorf("failed to list pull requests: %w", err)
+		return polledRepository{err: fmt.Errorf("listing pull requests: %w", err)}
 	}
-
-	s.log.Info("reconciling pull requests")
-	return s.reconcile(ctx, tf, source, prs, gitProvider)
+	return polledRepository{git: git, prs: prs}
 }
 
 // pullRequestInScope reports whether a pull request changes what tf would
@@ -199,29 +230,39 @@ func (s *Server) pullRequestInScope(ctx context.Context, tf *infrav1.Terraform, 
 		return true, nil
 	}
 
-	prefixes := []string{strings.TrimLeft(tf.Spec.Path, "./")}
+	prefixes := []string{path.Clean("/" + tf.Spec.Path)}
 	if render != nil && render.terraform != nil {
-		prefixes = append(prefixes, strings.TrimLeft(render.terraform.Spec.Path, "./"))
+		prefixes = append(prefixes, path.Clean("/"+render.terraform.Spec.Path))
 	}
-	if slices.Contains(prefixes, "") {
+	if slices.Contains(prefixes, "/") {
 		return true, nil
 	}
 
-	changes, err := gitProvider.ListPullRequestChanges(ctx, pr)
-	if err != nil {
-		return false, fmt.Errorf("listing pull request changes: %w", err)
-	}
-
-	for _, change := range changes {
-		for _, path := range []string{change.Path, change.PreviousPath} {
-			if path == "" {
-				continue
+	paths, cached := s.paths[pr]
+	if !cached {
+		changes, err := gitProvider.ListPullRequestChanges(ctx, pr)
+		if err != nil {
+			paths.err = fmt.Errorf("listing pull request changes: %w", err)
+		}
+		for _, change := range changes {
+			if change.Path != "" {
+				paths.files = append(paths.files, "/"+change.Path)
 			}
-			for _, prefix := range prefixes {
-				if strings.HasPrefix(path, prefix) {
-					s.log.Info("has terraform changed", "path", path)
-					return true, nil
-				}
+			if change.PreviousPath != "" {
+				paths.files = append(paths.files, "/"+change.PreviousPath)
+			}
+		}
+		if s.paths != nil && pr.Link != "" {
+			s.paths[pr] = paths
+		}
+	}
+	if paths.err != nil {
+		return false, paths.err
+	}
+	for _, file := range paths.files {
+		for _, prefix := range prefixes {
+			if file == prefix || strings.HasPrefix(file, prefix+"/") {
+				return true, nil
 			}
 		}
 	}
@@ -230,11 +271,18 @@ func (s *Server) pullRequestInScope(ctx context.Context, tf *infrav1.Terraform, 
 }
 
 // The list endpoint can omit mergeability until the provider resolves the PR individually.
-func resolveMerge(ctx context.Context, git provider.Provider, pr provider.PullRequest) (provider.PullRequest, error) {
+func (s *Server) resolveMerge(ctx context.Context, git provider.Provider, pr provider.PullRequest) (provider.PullRequest, error) {
 	if pr.MergeRef == "" || pr.MergeSha != "" || pr.Conflicting {
 		return pr, nil
 	}
-	return git.GetPullRequest(ctx, pr.Repository, pr.Number)
+	if cached, ok := s.merges[pr]; ok {
+		return cached.pr, cached.err
+	}
+	fresh, err := git.GetPullRequest(ctx, pr.Repository, pr.Number)
+	if s.merges != nil && pr.Link != "" {
+		s.merges[pr] = mergeResult{fresh, err}
+	}
+	return fresh, err
 }
 
 func (s *Server) scopedPlanSpec(ctx context.Context, original *infrav1.Terraform, git provider.Provider, pr provider.PullRequest, render *prRender) (*infrav1.TerraformSpec, error) {
@@ -338,7 +386,7 @@ func (s *Server) reconcile(ctx context.Context, original *infrav1.Terraform, sou
 }
 
 func (s *Server) reconcileBranch(ctx context.Context, original *infrav1.Terraform, source *sourcev1.GitRepository, tf *infrav1.Terraform, pr provider.PullRequest, id string, gitProvider provider.Provider) error {
-	fresh, err := resolveMerge(ctx, gitProvider, pr)
+	fresh, err := s.resolveMerge(ctx, gitProvider, pr)
 	if err != nil {
 		s.log.Error(err, "unable to refresh the pull request", "PR ID", id)
 	} else {
