@@ -40,6 +40,7 @@ type Server struct {
 	// Tests replace it; it defaults to renderForPullRequest.
 	render  func(ctx context.Context, original *infrav1.Terraform, source *sourcev1.GitRepository, pr provider.PullRequest, prID string) (*prRender, error)
 	renders renderCache
+	threads map[string]provider.PlannerThread
 }
 
 func New(options ...Option) (*Server, error) {
@@ -67,6 +68,7 @@ func (s *Server) Start(ctx context.Context) error {
 			return nil
 
 		case <-tick:
+			s.threads = make(map[string]provider.PlannerThread)
 			// Read the config in each iteration. The idea behind this decision is to
 			// allow the user to change the list of resources without the need of
 			// restart of the pod.
@@ -284,6 +286,10 @@ func commandSince(tf *infrav1.Terraform) time.Time {
 func (s *Server) reconcile(ctx context.Context, original *infrav1.Terraform, source *sourcev1.GitRepository, prs []provider.PullRequest, gitProvider provider.Provider) error {
 	log := s.log.WithValues("terraform", original.Name, "namespace", original.Namespace, "source", source.Name)
 
+	if reports, ok := gitProvider.(provider.ReportProvider); ok {
+		return s.reconcileReports(ctx, original, source, prs, gitProvider, reports)
+	}
+
 	log.Info("starting reconciliation ...")
 
 	// Create a map of the pull requests that get a plan, with the PR number as
@@ -340,7 +346,7 @@ func (s *Server) reconcile(ctx context.Context, original *infrav1.Terraform, sou
 
 		// Reconcile the Terraform objects related to each PR.
 		// If an error occurs, log it and continue with the next PR.
-		if err := s.reconcileTerraform(ctx, original, spec, source, pr, prId, s.branchPollingInterval); err != nil {
+		if err := s.reconcileTerraform(ctx, original, spec, source, pr, prId, "", s.branchPollingInterval); err != nil {
 			log.Error(err, "failed to reconcile Terraform object for PR", "PR ID", prId)
 		} else {
 			log.Info("successfully reconciled Terraform object for PR", "PR ID", prId)

@@ -10,7 +10,9 @@ Branch Planner supports **GitHub** (including GitHub Enterprise), **GitLab** (in
 
 ### Replan commands
 
-The Branch Planner also allows users to manually trigger the replan process. By simply commenting `!replan` under the PR or MR, the Branch Planner will be instructed to generate a new plan and post it under the PR/MR as a new comment.
+On GitHub, the first in-scope plan runs automatically. One planner comment contains results for every affected stack. A change to the PR head or base marks the report **STALE** and pauses planning, including newly affected stacks. Post a comment containing only `!replan` to run once against the current revisions. A conflicting PR needs its conflicts resolved before the command. Failed plans also wait for an explicit retry. `!ack` remains available to pause manually.
+
+Other providers retain their existing per-stack comment workflow.
 
 Now that you know what Branch Planner can do for you, follow the [guide to get started](./branch-planner-getting-started.md).
 

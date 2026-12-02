@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"strings"
 	"time"
 
 	"github.com/fluxcd/pkg/runtime/acl"
@@ -86,15 +87,23 @@ func (s *Server) getSource(ctx context.Context, tf *infrav1.Terraform) (*sourcev
 // reconcileTerraform creates or updates the plan-only copy of originalTF for
 // a pull request. spec is what the pull request would apply, which is the
 // in-cluster spec when it could not be rendered.
-func (s *Server) reconcileTerraform(ctx context.Context, originalTF *infrav1.Terraform, spec infrav1.TerraformSpec, originalSource *sourcev1.GitRepository, pr provider.PullRequest, prID string, interval time.Duration) error {
+func (s *Server) reconcileTerraform(ctx context.Context, originalTF *infrav1.Terraform, spec infrav1.TerraformSpec, originalSource *sourcev1.GitRepository, pr provider.PullRequest, prID, reportRun string, interval time.Duration) error {
 	branch := pr.HeadBranch
 	tfName := config.PullRequestObjectName(originalTF.Name, prID)
 	msg := fmt.Sprintf("Terraform object %s in the namespace %s", tfName, originalTF.Namespace)
-	source, err := s.reconcileSource(ctx, originalTF.Name, originalSource, planRef(pr), prID, interval)
+	ref := planRef(pr)
+	if reportRun != "" {
+		ref.Commit = pr.HeadSha
+	}
+	source, err := s.reconcileSource(ctx, originalTF.Name, originalSource, ref, prID, interval)
 	if err != nil {
 		return fmt.Errorf("unable to reconcile Source for %s: %w", msg, err)
 	}
 
+	if artifact := source.GetArtifact(); reportRun != "" && artifact != nil && !strings.HasSuffix(artifact.Revision, pr.HeadSha) {
+		// A recreated copy may encounter the previous run's source artifact.
+		return nil
+	}
 	tf := &infrav1.Terraform{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      tfName,
@@ -139,6 +148,10 @@ func (s *Server) reconcileTerraform(ctx context.Context, originalTF *infrav1.Ter
 			}
 		}
 
+		if reportRun != "" {
+			spec.Remediation = &infrav1.Remediation{Retries: 1}
+			metav1.SetMetaDataAnnotation(&tf.ObjectMeta, bpconfig.AnnotationReportRun, reportRun)
+		}
 		tf.Spec = *spec
 
 		tf.SetLabels(branchLabels)
@@ -235,6 +248,15 @@ func (s *Server) deleteTerraformAndSource(ctx context.Context, tf *infrav1.Terra
 	// Delete Terraform object
 	if err := s.clusterClient.Delete(ctx, tf); err != nil {
 		return fmt.Errorf("unable to delete %s: %w", tfMsg, err)
+	}
+
+	// The controller checks Suspend before processing its deletion finalizer.
+	if tf.Spec.Suspend {
+		patch := client.MergeFrom(tf.DeepCopy())
+		tf.Spec.Suspend = false
+		if err := client.IgnoreNotFound(s.clusterClient.Patch(ctx, tf, patch)); err != nil {
+			return err
+		}
 	}
 
 	// We have to wait for the Terraform object to be deleted before deleting the source

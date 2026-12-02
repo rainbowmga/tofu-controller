@@ -158,6 +158,10 @@ func (i *Informer) updateHandler(oldObj, newObj any) {
 		return
 	}
 
+	if new.Annotations[config.AnnotationReportRun] != "" {
+		return
+	}
+
 	for _, condition := range new.Status.Conditions {
 		if condition.Reason == infrav1.TFExecInitFailedReason || condition.Reason == infrav1.TFExecPlanFailedReason || condition.Reason == infrav1.PostPlanningWebhookFailedReason {
 			if ann := new.GetAnnotations(); ann != nil && ann[config.AnnotationErrorRevision] == new.Status.LastAttemptedRevision {
@@ -325,9 +329,13 @@ func (i *Informer) addErrorAnnotation(ctx context.Context, tf *infrav1.Terraform
 }
 
 func (i *Informer) getPlan(ctx context.Context, obj *infrav1.Terraform) (string, error) {
+	return ReadPlan(ctx, i.client, obj)
+}
+
+func ReadPlan(ctx context.Context, reader client.Reader, obj *infrav1.Terraform) (string, error) {
 	configMaps := &v1.ConfigMapList{}
 
-	if err := i.client.List(ctx, configMaps, client.InNamespace(obj.GetNamespace()), client.MatchingLabels{
+	if err := reader.List(ctx, configMaps, client.InNamespace(obj.GetNamespace()), client.MatchingLabels{
 		plan.TFPlanNameLabel:      plan.SafeLabelValue(obj.GetName()),
 		plan.TFPlanWorkspaceLabel: plan.SafeLabelValue(obj.WorkspaceName()),
 	}); err != nil {
