@@ -303,7 +303,7 @@ func (s *Server) deleteStaleRenderSources(ctx context.Context, namespace, url st
 		if open[src.Labels[bpconfig.LabelPRIDKey]] {
 			continue
 		}
-		if err := s.clusterClient.Delete(ctx, src); client.IgnoreNotFound(err) != nil {
+		if err := s.deleteObservedSource(ctx, src); err != nil {
 			return fmt.Errorf("unable to delete render source %s: %w", src.Name, err)
 		}
 	}

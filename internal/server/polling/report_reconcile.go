@@ -90,7 +90,7 @@ func (s *Server) planStack(ctx context.Context, original *infrav1.Terraform, sou
 		if err := save(); err != nil {
 			return err
 		}
-		if err := s.deleteTerraformAndSource(ctx, copy); err != nil {
+		if gone, err := s.deleteTerraformAndSource(ctx, copy); err != nil || !gone {
 			return err
 		}
 		copy = nil
@@ -149,7 +149,7 @@ func (s *Server) suspendCopy(ctx context.Context, tf *infrav1.Terraform) error {
 	if tf.Spec.Suspend && tf.Annotations[config.AnnotationReportRun] != "" {
 		return nil
 	}
-	patch := client.MergeFrom(tf.DeepCopy())
+	patch := client.MergeFromWithOptions(tf.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	if tf.Annotations[config.AnnotationReportRun] == "" {
 		if tf.Annotations == nil {
 			tf.Annotations = map[string]string{}

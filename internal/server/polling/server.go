@@ -317,7 +317,9 @@ func (s *Server) reconcile(ctx context.Context, original *infrav1.Terraform, sou
 		open[id] = true
 		tf := remaining[id]
 		delete(remaining, id)
-		if sticky {
+		if tf != nil && !tf.DeletionTimestamp.IsZero() {
+			_, err = s.deleteTerraformAndSource(ctx, tf)
+		} else if sticky {
 			err = s.planStack(ctx, original, source, tf, pr, id, gitProvider, reports)
 		} else {
 			err = s.reconcileBranch(ctx, original, source, tf, pr, id, gitProvider)
@@ -327,8 +329,10 @@ func (s *Server) reconcile(ctx context.Context, original *infrav1.Terraform, sou
 		}
 	}
 	for _, tf := range remaining {
-		errs = append(errs, s.deleteTerraformAndSource(ctx, tf))
+		_, err := s.deleteTerraformAndSource(ctx, tf)
+		errs = append(errs, err)
 	}
+	errs = append(errs, s.finishRetiringSources(ctx, original, source.Namespace))
 	errs = append(errs, s.deleteStaleRenderSources(ctx, source.Namespace, source.Spec.URL, open))
 	return errors.Join(errs...)
 }
@@ -363,11 +367,15 @@ func (s *Server) reconcileBranch(ctx context.Context, original *infrav1.Terrafor
 			if err != nil {
 				return err
 			}
+			if tf == nil {
+				return nil
+			}
 			return s.handlePlanCommand(ctx, tf, pr, gitProvider)
 		}
 	}
 	if tf != nil {
-		return s.deleteTerraformAndSource(ctx, tf)
+		_, err := s.deleteTerraformAndSource(ctx, tf)
+		return err
 	}
 	return nil
 }

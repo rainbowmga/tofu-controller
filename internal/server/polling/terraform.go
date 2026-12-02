@@ -12,8 +12,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	k8sLabels "k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
@@ -39,9 +37,7 @@ func (s *Server) listTerraformObjects(ctx context.Context, namespace string, lab
 	opts := []client.ListOption{client.InNamespace(namespace)}
 
 	if labels != nil {
-		opts = append(opts, client.MatchingLabelsSelector{
-			Selector: k8sLabels.Set(labels).AsSelector(),
-		})
+		opts = append(opts, client.MatchingLabels(labels))
 	}
 
 	if err := s.clusterClient.List(ctx, tfList, opts...); err != nil {
@@ -100,6 +96,9 @@ func (s *Server) reconcileTerraform(ctx context.Context, originalTF *infrav1.Ter
 		return nil, fmt.Errorf("unable to reconcile Source for %s: %w", msg, err)
 	}
 
+	if !source.DeletionTimestamp.IsZero() {
+		return nil, nil
+	}
 	if artifact := source.GetArtifact(); reportRun != "" && artifact != nil && !strings.HasSuffix(artifact.Revision, pr.HeadSha) {
 		// A recreated copy may encounter the previous run's source artifact.
 		return nil, nil
@@ -196,6 +195,9 @@ func (s *Server) reconcileSource(ctx context.Context, tfName string, originalSou
 	branchLabels := s.createLabels(originalSource.Labels, originalSource.Name, prID)
 
 	op, err := controllerutil.CreateOrUpdate(ctx, s.clusterClient, source, func() error {
+		if !source.DeletionTimestamp.IsZero() {
+			return nil
+		}
 		source.SetLabels(branchLabels)
 
 		spec := originalSource.Spec.DeepCopy()
@@ -231,58 +233,86 @@ func (s *Server) createLabels(labels map[string]string, originalName string, prI
 	return resultLabels
 }
 
-func (s *Server) deleteTerraformAndSource(ctx context.Context, tf *infrav1.Terraform) error {
-	const (
-		pollInterval = 5 * time.Second // Interval to check the deletion status
-		pollTimeout  = 2 * time.Minute // Total time before timing out
-	)
+// A plan copy can reference a GitRepository in another namespace. Persist its
+// cleanup request on the source before deleting the copy, whose finalizer needs it.
+const retiringStackLabel = "infra.weave.works/retiring-stack"
 
-	tfMsg := fmt.Sprintf("Terraform %s in the namespace %s", tf.Name, tf.Namespace)
-
-	// Get source, but not yet delete it
-	source, err := s.getSource(ctx, tf)
-	if err != nil {
-		return fmt.Errorf("unable to get Source for %s: %w", tfMsg, err)
+func (s *Server) deleteTerraformAndSource(ctx context.Context, tf *infrav1.Terraform) (bool, error) {
+	original := tf.Labels[config.LabelPrimaryResourceKey]
+	id := tf.Labels[config.LabelPRIDKey]
+	if !tf.Spec.PlanOnly || tf.Labels[config.LabelKey] != config.LabelValue || tf.Name != config.PullRequestObjectName(original, id) {
+		return false, fmt.Errorf("refusing to delete unmanaged plan copy %s", client.ObjectKeyFromObject(tf))
 	}
-
-	// Delete Terraform object
-	if err := s.clusterClient.Delete(ctx, tf); err != nil {
-		return fmt.Errorf("unable to delete %s: %w", tfMsg, err)
+	src, err := s.getSource(ctx, tf)
+	if err != nil && !errors.IsNotFound(err) {
+		return false, err
 	}
+	if src != nil {
+		if src.Labels[config.LabelKey] != config.LabelValue || src.Labels[config.LabelPRIDKey] != id || src.Name != config.SourceName(original, src.Labels[config.LabelPrimaryResourceKey], id) {
+			return false, fmt.Errorf("source %s is not owned by plan copy %s", client.ObjectKeyFromObject(src), client.ObjectKeyFromObject(tf))
+		}
+		stack := config.GenerateUniqueHash(tf.Namespace, original)
+		if src.Labels[retiringStackLabel] != stack {
+			patch := client.MergeFromWithOptions(src.DeepCopy(), client.MergeFromWithOptimisticLock{})
+			src.Labels[retiringStackLabel] = stack
+			if err := s.clusterClient.Patch(ctx, src, patch); err != nil {
+				return false, err
+			}
+		}
+	}
+	if tf.DeletionTimestamp.IsZero() {
+		if err := client.IgnoreNotFound(s.clusterClient.Delete(ctx, tf, client.Preconditions{UID: &tf.UID})); err != nil {
+			return false, err
+		}
+	}
+	current := &infrav1.Terraform{}
+	if err := s.clusterClient.Get(ctx, client.ObjectKeyFromObject(tf), current); !errors.IsNotFound(err) {
+		if err != nil {
+			return false, err
+		}
+		// The Terraform controller checks Suspend before processing deletion.
+		if current.UID == tf.UID && !current.DeletionTimestamp.IsZero() && current.Spec.Suspend {
+			patch := client.MergeFromWithOptions(current.DeepCopy(), client.MergeFromWithOptimisticLock{})
+			current.Spec.Suspend = false
+			err = s.clusterClient.Patch(ctx, current, patch)
+		}
+		return false, client.IgnoreNotFound(err)
+	}
+	if src != nil {
+		return true, s.deleteObservedSource(ctx, src)
+	}
+	return true, nil
+}
 
-	// The controller checks Suspend before processing its deletion finalizer.
-	if tf.Spec.Suspend {
-		patch := client.MergeFrom(tf.DeepCopy())
-		tf.Spec.Suspend = false
-		if err := client.IgnoreNotFound(s.clusterClient.Patch(ctx, tf, patch)); err != nil {
+func (s *Server) deleteObservedSource(ctx context.Context, src *sourcev1.GitRepository) error {
+	return client.IgnoreNotFound(s.clusterClient.Delete(ctx, src, client.Preconditions{UID: &src.UID, ResourceVersion: &src.ResourceVersion}))
+}
+
+func (s *Server) finishRetiringSources(ctx context.Context, original *infrav1.Terraform, namespace string) error {
+	var sources sourcev1.GitRepositoryList
+	if err := s.clusterClient.List(ctx, &sources, client.InNamespace(namespace), client.MatchingLabels{
+		config.LabelKey:    config.LabelValue,
+		retiringStackLabel: config.GenerateUniqueHash(original.Namespace, original.Name),
+	}); err != nil {
+		return err
+	}
+	for i := range sources.Items {
+		src := &sources.Items[i]
+		id := src.Labels[config.LabelPRIDKey]
+		if src.Name != config.SourceName(original.Name, src.Labels[config.LabelPrimaryResourceKey], id) {
+			continue
+		}
+		key := client.ObjectKey{Namespace: original.Namespace, Name: config.PullRequestObjectName(original.Name, id)}
+		if err := s.clusterClient.Get(ctx, key, &infrav1.Terraform{}); !errors.IsNotFound(err) {
+			if err != nil {
+				return err
+			}
+			continue
+		}
+		if err := s.deleteObservedSource(ctx, src); err != nil {
 			return err
 		}
 	}
-
-	// We have to wait for the Terraform object to be deleted before deleting the source
-	err = wait.PollUntilContextTimeout(ctx, pollInterval, pollTimeout, true, func(ctx context.Context) (bool, error) {
-		if err := s.clusterClient.Get(ctx, client.ObjectKey{Name: tf.Name, Namespace: tf.Namespace}, tf); err != nil {
-			if errors.IsNotFound(err) {
-				return true, nil // Terraform object is deleted
-			}
-			return false, err // An error occurred
-		}
-		return false, nil // Terraform object still exists
-	})
-
-	if err != nil {
-		return fmt.Errorf("error waiting for %s to be deleted: %w", tfMsg, err)
-	}
-
-	s.log.Info(fmt.Sprintf("deleted %s", tfMsg))
-
-	sourceMsg := fmt.Sprintf("Source %s in the namespace %s", source.Name, source.Namespace)
-	if err := s.clusterClient.Delete(ctx, source); err != nil {
-		return fmt.Errorf("unable to delete %s: %w", sourceMsg, err)
-	}
-
-	s.log.Info(fmt.Sprintf("deleted %s", sourceMsg))
-
 	return nil
 }
 
