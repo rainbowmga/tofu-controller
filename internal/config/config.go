@@ -19,6 +19,7 @@ const (
 	LabelPRIDKey            = "infra.weave.works/pr-id"
 	LabelPrimaryResourceKey = "infra.weave.works/primary-resource"
 	AnnotationCommentIDKey  = "infra.weave.works/comment-id"
+	AnnotationReportRun     = "infra.weave.works/report-run"
 	AnnotationErrorRevision = "infra.weave.works/error-revision"
 	// AnnotationCommentedPlanAt is the LastPlanAt of the plan the informer last
 	// commented on, so an update of the object does not comment on it again.

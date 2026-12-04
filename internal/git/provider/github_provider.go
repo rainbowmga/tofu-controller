@@ -28,24 +28,54 @@ type GitHubProvider struct {
 func (p *GitHubProvider) ListPullRequestChanges(ctx context.Context, pr PullRequest) ([]Change, error) {
 	changes := []Change{}
 
-	changeList, _, err := p.client.PullRequests.ListChanges(ctx, pr.Repository.String(), pr.Number, &scm.ListOptions{})
-	if err != nil {
-		return changes, fmt.Errorf("unable to list pull request changes: %w", err)
-	}
+	opts := scm.ListOptions{Page: 1, Size: defaultPageSize}
+	for {
+		changeList, res, err := p.client.PullRequests.ListChanges(ctx, pr.Repository.String(), pr.Number, &opts)
+		if err != nil {
+			return nil, fmt.Errorf("listing changed files for PR %d: %w", pr.Number, err)
+		}
+		for _, change := range changeList {
+			changes = append(changes, Change{
+				Path:         change.Path,
+				PreviousPath: change.PreviousPath,
+				Patch:        change.Patch,
+				Sha:          change.Sha,
+				Additions:    change.Additions,
+				Deletions:    change.Deletions,
+				Changes:      change.Changes,
+				Added:        change.Added,
+				Renamed:      change.Renamed,
+				Deleted:      change.Deleted,
+			})
+		}
 
-	for _, change := range changeList {
-		changes = append(changes, Change{
-			Path:         change.Path,
-			PreviousPath: change.PreviousPath,
-			Patch:        change.Patch,
-			Sha:          change.Sha,
-			Additions:    change.Additions,
-			Deletions:    change.Deletions,
-			Changes:      change.Changes,
-			Added:        change.Added,
-			Renamed:      change.Renamed,
-			Deleted:      change.Deleted,
-		})
+		if res.Page.Next == 0 {
+			break
+		}
+		if res.Page.Next <= opts.Page || opts.Page >= maxPages {
+			return nil, fmt.Errorf("incomplete changed-file list for PR %d", pr.Number)
+		}
+		opts.Page = res.Page.Next
+	}
+	// GitHub stops serving files at 3,000, even if more changed.
+	if len(changes) >= 3000 {
+		res, err := p.client.Do(ctx, &scm.Request{Method: http.MethodGet, Path: fmt.Sprintf("repos/%s/pulls/%d", pr.Repository.String(), pr.Number)})
+		if err != nil {
+			return nil, err
+		}
+		defer res.Body.Close()
+		var detail struct {
+			ChangedFiles int `json:"changed_files"`
+		}
+		if res.Status != http.StatusOK {
+			return nil, fmt.Errorf("checking file count for PR %d: HTTP %d", pr.Number, res.Status)
+		}
+		if err := json.NewDecoder(res.Body).Decode(&detail); err != nil {
+			return nil, err
+		}
+		if detail.ChangedFiles != len(changes) {
+			return nil, fmt.Errorf("PR %d lists %d of %d changed files", pr.Number, len(changes), detail.ChangedFiles)
+		}
 	}
 
 	return changes, nil
@@ -115,8 +145,11 @@ func (p *GitHubProvider) ListPullRequests(ctx context.Context, repo Repository) 
 			prs = append(prs, githubPullRequest(repo, pr))
 		}
 
-		if res.Page.Next == 0 || opts.Page >= maxPages {
+		if res.Page.Next == 0 {
 			break
+		}
+		if opts.Page >= maxPages || res.Page.Next <= opts.Page {
+			return nil, fmt.Errorf("incomplete open PR list for %s", repo.String())
 		}
 		opts.Page = res.Page.Next
 	}
