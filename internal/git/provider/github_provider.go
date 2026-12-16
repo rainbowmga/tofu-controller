@@ -115,6 +115,46 @@ func (p *GitHubProvider) CommitsBehindBase(ctx context.Context, pr PullRequest) 
 	return out.BehindBy, nil
 }
 
+// compareFileLimit is how many files GitHub lists for a comparison at most.
+const compareFileLimit = 300
+
+func (p *GitHubProvider) ChangedPaths(ctx context.Context, repo Repository, base, head string) ([]string, error) {
+	res, err := p.client.Do(ctx, &scm.Request{
+		Method: http.MethodGet,
+		// per_page bounds the commits listed; the files are listed whole.
+		Path: fmt.Sprintf("repos/%s/compare/%s...%s?per_page=1", repo.String(), base, head),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to compare %s with %s: %w", base, head, err)
+	}
+	defer res.Body.Close()
+	if res.Status >= 300 {
+		return nil, fmt.Errorf("failed to compare %s with %s: status %d", base, head, res.Status)
+	}
+	var out struct {
+		Files []struct {
+			Filename         string `json:"filename"`
+			PreviousFilename string `json:"previous_filename"`
+		} `json:"files"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
+		return nil, fmt.Errorf("failed to decode the comparison of %s with %s: %w", base, head, err)
+	}
+	if len(out.Files) >= compareFileLimit {
+		return nil, ErrChangesUnavailable
+	}
+	var paths []string
+	for _, f := range out.Files {
+		if f.Filename != "" {
+			paths = append(paths, f.Filename)
+		}
+		if f.PreviousFilename != "" {
+			paths = append(paths, f.PreviousFilename)
+		}
+	}
+	return paths, nil
+}
+
 func githubPullRequest(repo Repository, pr *scm.PullRequest) PullRequest {
 	return PullRequest{
 		Repository:  repo,

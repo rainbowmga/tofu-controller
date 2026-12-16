@@ -2,6 +2,9 @@ package polling
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -33,7 +36,11 @@ func (s *Server) planStack(ctx context.Context, original *infrav1.Terraform, sou
 			s.threads[cacheKey] = thread
 		}
 	}
-	r, replanning, err := s.reportForPoll(ctx, git, pr, thread, copy != nil && (thread.Report == nil || copy.Annotations[config.AnnotationReportRun] == ""))
+	in := stackInputs{key: original.Namespace + "/" + original.Name, modules: []string{original.Spec.Path}, applied: plannedFieldsDigest(original.Spec)}
+	if copy != nil {
+		in.modules = append(in.modules, copy.Spec.Path)
+	}
+	r, replanning, err := s.reportForPoll(ctx, git, pr, thread, in, copy != nil && (thread.Report == nil || copy.Annotations[config.AnnotationReportRun] == ""))
 	if err != nil {
 		return err
 	}
@@ -59,7 +66,7 @@ func (s *Server) planStack(ctx context.Context, original *infrav1.Terraform, sou
 		return nil
 	}
 
-	key := original.Namespace + "/" + original.Name
+	key := in.key
 	run := fmt.Sprintf("%s/%s/%d", r.Head, r.Base, r.Command)
 	if r.Paused != "" {
 		if copy != nil {
@@ -137,12 +144,40 @@ func (s *Server) planStack(ctx context.Context, original *infrav1.Terraform, sou
 			return err
 		}
 	}
-	r.section(key, pendingStatus)
+	r.planned(key, in.applied)
 	if err := save(); err != nil {
 		return err
 	}
 	_, err = s.reconcileTerraform(ctx, original, *spec, source, pr, id, run, s.branchPollingInterval)
 	return err
+}
+
+// baseMoveAffects says why a stack's plan is stale after the base moved from
+// the planned base to the current one, or nothing when the move left the
+// stack's module and merged manifests alone. The plan is of the head, so a
+// base move only matters when it changes what the stack plans against.
+func (s *Server) baseMoveAffects(ctx context.Context, git provider.Provider, pr provider.PullRequest, r planReport, in stackInputs) (string, error) {
+	if r.sections[in.key] == "" {
+		return "", nil
+	}
+	applied, recorded := r.Applied[in.key]
+	if !recorded {
+		return "The PR base changed.", nil
+	}
+	if applied != in.applied {
+		return fmt.Sprintf("The merged manifests of `%s` changed.", in.key), nil
+	}
+	files, err := s.pathsChangedBetween(ctx, git, pr.Repository, r.Base, pr.BaseSha)
+	if errors.Is(err, provider.ErrChangesUnavailable) {
+		return "The PR base changed.", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if file := firstUnder(files, modulePrefixes(in.modules...)); file != "" {
+		return fmt.Sprintf("`%s` changed under the module of `%s`.", file, in.key), nil
+	}
+	return "", nil
 }
 
 func (s *Server) suspendCopy(ctx context.Context, tf *infrav1.Terraform) error {
@@ -179,7 +214,23 @@ func (s *Server) reportResult(ctx context.Context, tf *infrav1.Terraform, head s
 	return "```hcl\n" + output + "\n```", true, err
 }
 
-func (s *Server) reportForPoll(ctx context.Context, git provider.Provider, pr provider.PullRequest, thread provider.PlannerThread, legacy bool) (planReport, bool, error) {
+// stackInputs is what a stack's plan depends on besides the pull request:
+// the module directories it plans, and the planned fields of the in-cluster
+// object, digested.
+type stackInputs struct {
+	key     string
+	modules []string
+	applied string
+}
+
+func plannedFieldsDigest(spec infrav1.TerraformSpec) string {
+	var none infrav1.TerraformSpec
+	encoded, _ := json.Marshal(plannedSpec(none, spec))
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:8])
+}
+
+func (s *Server) reportForPoll(ctx context.Context, git provider.Provider, pr provider.PullRequest, thread provider.PlannerThread, in stackInputs, legacy bool) (planReport, bool, error) {
 	r := planReport{reportRevision: reportRevision{Head: pr.HeadSha, Base: pr.BaseSha}, sections: map[string]string{}}
 	command := false
 	if thread.Report != nil {
@@ -189,8 +240,14 @@ func (s *Server) reportForPoll(ctx context.Context, git provider.Provider, pr pr
 			return r, false, err
 		}
 		command = thread.CommandID > max(r.Command, thread.Report.ID)
-		if r.Paused == "" && (r.Head != pr.HeadSha || r.Base != pr.BaseSha) {
-			r.Paused = "The PR head or base changed."
+		if r.Paused == "" && r.Head != pr.HeadSha {
+			r.Paused = "The PR head changed."
+		}
+		if r.Paused == "" && r.Base != pr.BaseSha {
+			r.Paused, err = s.baseMoveAffects(ctx, git, pr, r, in)
+			if err != nil {
+				return r, false, err
+			}
 		}
 	}
 	if legacy && r.Command == 0 {

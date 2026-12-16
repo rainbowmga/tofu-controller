@@ -16,6 +16,10 @@ type reportRevision struct {
 	Command int
 	Paused  string
 	Behind  int
+	// Applied holds, per planned stack, the digest of the planned fields of
+	// the in-cluster object when the stack was planned, so a later base move
+	// that changes the merged manifests of the stack is noticed.
+	Applied map[string]string
 }
 
 type planReport struct {
@@ -85,6 +89,14 @@ func (r *planReport) section(key, status string) {
 }
 
 const pendingStatus = "Planning…"
+
+func (r *planReport) planned(key, applied string) {
+	r.section(key, pendingStatus)
+	if r.Applied == nil {
+		r.Applied = map[string]string{}
+	}
+	r.Applied[key] = applied
+}
 
 func (r *planReport) pending(key string) bool {
 	return r.sections[key] == "### "+key+"\n\n"+pendingStatus+"\n"
