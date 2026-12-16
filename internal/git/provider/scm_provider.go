@@ -100,6 +100,10 @@ func (p *scmProvider) CommitsBehindBase(context.Context, PullRequest) (int, erro
 	return 0, nil
 }
 
+func (p *scmProvider) ChangedPaths(context.Context, Repository, string, string) ([]string, error) {
+	return nil, ErrChangesUnavailable
+}
+
 func (p *scmProvider) GetPullRequest(ctx context.Context, repo Repository, number int) (PullRequest, error) {
 	pr, _, err := p.client.PullRequests.Find(ctx, repo.String(), number)
 	if err != nil {

@@ -26,6 +26,22 @@ type FakeProvider struct {
 		result1 *provider.Comment
 		result2 error
 	}
+	ChangedPathsStub        func(context.Context, provider.Repository, string, string) ([]string, error)
+	changedPathsMutex       sync.RWMutex
+	changedPathsArgsForCall []struct {
+		arg1 context.Context
+		arg2 provider.Repository
+		arg3 string
+		arg4 string
+	}
+	changedPathsReturns struct {
+		result1 []string
+		result2 error
+	}
+	changedPathsReturnsOnCall map[int]struct {
+		result1 []string
+		result2 error
+	}
 	CommitsBehindBaseStub        func(context.Context, provider.PullRequest) (int, error)
 	commitsBehindBaseMutex       sync.RWMutex
 	commitsBehindBaseArgsForCall []struct {
@@ -227,6 +243,73 @@ func (fake *FakeProvider) AddCommentToPullRequestReturnsOnCall(i int, result1 *p
 	}
 	fake.addCommentToPullRequestReturnsOnCall[i] = struct {
 		result1 *provider.Comment
+		result2 error
+	}{result1, result2}
+}
+
+func (fake *FakeProvider) ChangedPaths(arg1 context.Context, arg2 provider.Repository, arg3 string, arg4 string) ([]string, error) {
+	fake.changedPathsMutex.Lock()
+	ret, specificReturn := fake.changedPathsReturnsOnCall[len(fake.changedPathsArgsForCall)]
+	fake.changedPathsArgsForCall = append(fake.changedPathsArgsForCall, struct {
+		arg1 context.Context
+		arg2 provider.Repository
+		arg3 string
+		arg4 string
+	}{arg1, arg2, arg3, arg4})
+	stub := fake.ChangedPathsStub
+	fakeReturns := fake.changedPathsReturns
+	fake.recordInvocation("ChangedPaths", []interface{}{arg1, arg2, arg3, arg4})
+	fake.changedPathsMutex.Unlock()
+	if stub != nil {
+		return stub(arg1, arg2, arg3, arg4)
+	}
+	if specificReturn {
+		return ret.result1, ret.result2
+	}
+	return fakeReturns.result1, fakeReturns.result2
+}
+
+func (fake *FakeProvider) ChangedPathsCallCount() int {
+	fake.changedPathsMutex.RLock()
+	defer fake.changedPathsMutex.RUnlock()
+	return len(fake.changedPathsArgsForCall)
+}
+
+func (fake *FakeProvider) ChangedPathsCalls(stub func(context.Context, provider.Repository, string, string) ([]string, error)) {
+	fake.changedPathsMutex.Lock()
+	defer fake.changedPathsMutex.Unlock()
+	fake.ChangedPathsStub = stub
+}
+
+func (fake *FakeProvider) ChangedPathsArgsForCall(i int) (context.Context, provider.Repository, string, string) {
+	fake.changedPathsMutex.RLock()
+	defer fake.changedPathsMutex.RUnlock()
+	argsForCall := fake.changedPathsArgsForCall[i]
+	return argsForCall.arg1, argsForCall.arg2, argsForCall.arg3, argsForCall.arg4
+}
+
+func (fake *FakeProvider) ChangedPathsReturns(result1 []string, result2 error) {
+	fake.changedPathsMutex.Lock()
+	defer fake.changedPathsMutex.Unlock()
+	fake.ChangedPathsStub = nil
+	fake.changedPathsReturns = struct {
+		result1 []string
+		result2 error
+	}{result1, result2}
+}
+
+func (fake *FakeProvider) ChangedPathsReturnsOnCall(i int, result1 []string, result2 error) {
+	fake.changedPathsMutex.Lock()
+	defer fake.changedPathsMutex.Unlock()
+	fake.ChangedPathsStub = nil
+	if fake.changedPathsReturnsOnCall == nil {
+		fake.changedPathsReturnsOnCall = make(map[int]struct {
+			result1 []string
+			result2 error
+		})
+	}
+	fake.changedPathsReturnsOnCall[i] = struct {
+		result1 []string
 		result2 error
 	}{result1, result2}
 }

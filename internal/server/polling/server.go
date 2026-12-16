@@ -45,6 +45,7 @@ type Server struct {
 	repositories map[string]polledRepository
 	paths        map[provider.PullRequest]changedPaths
 	merges       map[provider.PullRequest]mergeResult
+	compares     map[string]changedPaths
 }
 
 type mergeResult struct {
@@ -85,6 +86,7 @@ func (s *Server) beginPoll() {
 	s.repositories = make(map[string]polledRepository)
 	s.paths = make(map[provider.PullRequest]changedPaths)
 	s.merges = make(map[provider.PullRequest]mergeResult)
+	s.compares = make(map[string]changedPaths)
 }
 
 func (s *Server) Start(ctx context.Context) error {
@@ -230,10 +232,11 @@ func (s *Server) pullRequestInScope(ctx context.Context, tf *infrav1.Terraform, 
 		return true, nil
 	}
 
-	prefixes := []string{path.Clean("/" + tf.Spec.Path)}
+	modules := []string{tf.Spec.Path}
 	if render != nil && render.terraform != nil {
-		prefixes = append(prefixes, path.Clean("/"+render.terraform.Spec.Path))
+		modules = append(modules, render.terraform.Spec.Path)
 	}
+	prefixes := modulePrefixes(modules...)
 	if slices.Contains(prefixes, "/") {
 		return true, nil
 	}
@@ -246,10 +249,10 @@ func (s *Server) pullRequestInScope(ctx context.Context, tf *infrav1.Terraform, 
 		}
 		for _, change := range changes {
 			if change.Path != "" {
-				paths.files = append(paths.files, "/"+change.Path)
+				paths.files = append(paths.files, change.Path)
 			}
 			if change.PreviousPath != "" {
-				paths.files = append(paths.files, "/"+change.PreviousPath)
+				paths.files = append(paths.files, change.PreviousPath)
 			}
 		}
 		if s.paths != nil && pr.Link != "" {
@@ -259,15 +262,45 @@ func (s *Server) pullRequestInScope(ctx context.Context, tf *infrav1.Terraform, 
 	if paths.err != nil {
 		return false, paths.err
 	}
-	for _, file := range paths.files {
+	return firstUnder(paths.files, prefixes) != "", nil
+}
+
+// modulePrefixes turns module paths as written in a Terraform spec into
+// repository-rooted directory prefixes.
+func modulePrefixes(modules ...string) []string {
+	prefixes := make([]string, 0, len(modules))
+	for _, module := range modules {
+		prefixes = append(prefixes, path.Clean("/"+module))
+	}
+	return prefixes
+}
+
+// firstUnder returns the first repository-relative file inside one of the
+// prefixes, or nothing.
+func firstUnder(files, prefixes []string) string {
+	for _, file := range files {
+		rooted := path.Clean("/" + file)
 		for _, prefix := range prefixes {
-			if file == prefix || strings.HasPrefix(file, prefix+"/") {
-				return true, nil
+			if rooted == prefix || strings.HasPrefix(rooted, prefix+"/") {
+				return file
 			}
 		}
 	}
+	return ""
+}
 
-	return false, nil
+// pathsChangedBetween lists the files that differ between two revisions,
+// once per poll.
+func (s *Server) pathsChangedBetween(ctx context.Context, git provider.Provider, repo provider.Repository, base, head string) ([]string, error) {
+	key := repo.String() + "#" + base + "..." + head
+	if cached, ok := s.compares[key]; ok {
+		return cached.files, cached.err
+	}
+	files, err := git.ChangedPaths(ctx, repo, base, head)
+	if s.compares != nil {
+		s.compares[key] = changedPaths{files: files, err: err}
+	}
+	return files, err
 }
 
 // The list endpoint can omit mergeability until the provider resolves the PR individually.

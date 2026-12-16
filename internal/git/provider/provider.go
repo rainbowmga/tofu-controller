@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -25,6 +26,10 @@ func validateHostname(hostname string) error {
 	return nil
 }
 
+// ErrChangesUnavailable means a provider cannot list the files that differ
+// between two revisions, or lists only part of them.
+var ErrChangesUnavailable = errors.New("changed paths are unavailable")
+
 type ProviderType string
 
 const (
@@ -46,6 +51,10 @@ type Provider interface {
 	// CommitsBehindBase is how many commits the base branch has that the
 	// pull request's head does not; 0 when the provider cannot tell.
 	CommitsBehindBase(ctx context.Context, pr PullRequest) (int, error)
+	// ChangedPaths lists the files that differ between two revisions,
+	// including the previous names of renamed files. It returns
+	// ErrChangesUnavailable when the provider cannot list them all.
+	ChangedPaths(ctx context.Context, repo Repository, base, head string) ([]string, error)
 	AddCommentToPullRequest(ctx context.Context, repo PullRequest, body []byte) (*Comment, error)
 	GetLastComments(ctx context.Context, pr PullRequest, since time.Time) ([]*Comment, error)
 	UpdateCommentOfPullRequest(ctx context.Context, pr PullRequest, commentID int, body []byte) error
